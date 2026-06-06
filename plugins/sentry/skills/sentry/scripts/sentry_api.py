@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -12,6 +13,7 @@ from urllib.request import Request, urlopen
 DEFAULT_BASE_URL = "https://sentry.io"
 DEFAULT_ORG = "your-org"
 DEFAULT_PROJECT = "your-project"
+DEFAULT_ENVIRONMENT = "production"
 MAX_LIMIT = 50
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -78,6 +80,17 @@ def request_json(url, token, retries=1):
             raise RuntimeError(f"Network error for {url}: {err.reason}") from err
 
 
+def read_sentryclirc_token():
+    config_path = Path.home() / ".sentryclirc"
+    try:
+        config = config_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+    match = re.search(r"^\s*token\s*=\s*(\S+)\s*$", config, flags=re.MULTILINE)
+    return match.group(1) if match else ""
+
+
 def build_url(base_url, path, params=None):
     base = base_url.rstrip("/")
     url = f"{base}{path}"
@@ -132,6 +145,20 @@ def handle_list_issues(args, token, base_url):
     return issues
 
 
+def handle_list_projects(args, token, base_url):
+    require_org(args.org)
+    path = f"/api/0/organizations/{args.org}/projects/"
+    projects = paged_get(base_url, path, {}, token, MAX_LIMIT)
+    return [
+        {
+            "slug": project.get("slug"),
+            "name": project.get("name"),
+            "platform": project.get("platform"),
+        }
+        for project in projects
+    ]
+
+
 def handle_issue_detail(args, token, base_url):
     require_org(args.org)
     path = f"/api/0/organizations/{args.org}/issues/{args.issue_id}/"
@@ -166,6 +193,78 @@ def handle_event_detail(args, token, base_url):
     return data
 
 
+def issue_window_count(issue, time_range):
+    stats = issue.get("stats", {}).get(time_range, [])
+    return sum(bucket[1] for bucket in stats if isinstance(bucket, list) and len(bucket) > 1)
+
+
+def compact_issue(issue, project, time_range):
+    return {
+        "project": project,
+        "shortId": issue.get("shortId"),
+        "id": issue.get("id"),
+        "title": issue.get("title"),
+        "culprit": issue.get("culprit"),
+        "level": issue.get("level"),
+        "status": issue.get("status"),
+        "substatus": issue.get("substatus"),
+        "priority": issue.get("priority"),
+        "totalCount": int(issue.get("count") or 0),
+        "windowCount": issue_window_count(issue, time_range),
+        "userCount": issue.get("userCount"),
+        "firstSeen": issue.get("firstSeen"),
+        "lastSeen": issue.get("lastSeen"),
+        "permalink": issue.get("permalink"),
+        "metadataType": (issue.get("metadata") or {}).get("type"),
+        "metadataValue": (issue.get("metadata") or {}).get("value"),
+    }
+
+
+def handle_production_summary(args, token, base_url):
+    require_org(args.org)
+    time_range = args.time_range
+    environment = args.environment
+    limit = min(args.limit, MAX_LIMIT)
+
+    if args.projects:
+        projects = [project.strip() for project in args.projects.split(",") if project.strip()]
+    else:
+        projects = [project["slug"] for project in handle_list_projects(args, token, base_url)]
+
+    rows = []
+    for project in projects:
+        params = {
+            "statsPeriod": time_range,
+            "environment": environment,
+            "query": args.query,
+            "sort": "freq",
+        }
+        path = f"/api/0/projects/{args.org}/{project}/issues/"
+        issues = paged_get(base_url, path, params, token, MAX_LIMIT)
+        rows.extend(compact_issue(issue, project, time_range) for issue in issues)
+
+    rows.sort(
+        key=lambda row: (
+            row["windowCount"],
+            row["totalCount"],
+            row["lastSeen"] or "",
+        ),
+        reverse=True,
+    )
+    active_rows = [row for row in rows if row["windowCount"] > 0]
+
+    return {
+        "org": args.org,
+        "environment": environment,
+        "timeRange": time_range,
+        "projectsChecked": projects,
+        "issueRows": len(rows),
+        "activeIssuesInWindow": len(active_rows),
+        "eventsInWindow": sum(row["windowCount"] for row in rows),
+        "issues": active_rows[:limit],
+    }
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Read-only Sentry API helper for issues and events"
@@ -193,9 +292,11 @@ def build_parser():
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    list_projects = subparsers.add_parser("list-projects", help="List projects")
+
     list_issues = subparsers.add_parser("list-issues", help="List issues")
     list_issues.add_argument("--time-range", default="24h")
-    list_issues.add_argument("--environment", default="prod")
+    list_issues.add_argument("--environment", default=DEFAULT_ENVIRONMENT)
     list_issues.add_argument("--query", default="")
     list_issues.add_argument("--limit", type=int, default=20)
 
@@ -205,7 +306,7 @@ def build_parser():
     issue_events = subparsers.add_parser("issue-events", help="Issue events")
     issue_events.add_argument("issue_id")
     issue_events.add_argument("--time-range", default="24h")
-    issue_events.add_argument("--environment", default="prod")
+    issue_events.add_argument("--environment", default=DEFAULT_ENVIRONMENT)
     issue_events.add_argument("--query", default="")
     issue_events.add_argument("--limit", type=int, default=20)
 
@@ -217,6 +318,20 @@ def build_parser():
         help="Include event entries (may contain stack traces)",
     )
 
+    production_summary = subparsers.add_parser(
+        "production-summary",
+        help="Summarize unresolved production issues across projects",
+    )
+    production_summary.add_argument("--time-range", default="24h", choices=["24h", "14d"])
+    production_summary.add_argument("--environment", default=DEFAULT_ENVIRONMENT)
+    production_summary.add_argument("--query", default="is:unresolved")
+    production_summary.add_argument("--limit", type=int, default=20)
+    production_summary.add_argument(
+        "--projects",
+        default="",
+        help="Comma-separated project slugs. Defaults to every project in the org.",
+    )
+
     return parser
 
 
@@ -224,13 +339,15 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
 
-    token = os.environ.get("SENTRY_AUTH_TOKEN")
+    token = os.environ.get("SENTRY_AUTH_TOKEN") or read_sentryclirc_token()
     if not token:
-        raise RuntimeError("Missing SENTRY_AUTH_TOKEN env var.")
+        raise RuntimeError("Missing SENTRY_AUTH_TOKEN env var and no token found in ~/.sentryclirc.")
 
     base_url = args.base_url
 
-    if args.command == "list-issues":
+    if args.command == "list-projects":
+        data = handle_list_projects(args, token, base_url)
+    elif args.command == "list-issues":
         data = handle_list_issues(args, token, base_url)
     elif args.command == "issue-detail":
         data = handle_issue_detail(args, token, base_url)
@@ -238,6 +355,8 @@ def main():
         data = handle_issue_events(args, token, base_url)
     elif args.command == "event-detail":
         data = handle_event_detail(args, token, base_url)
+    elif args.command == "production-summary":
+        data = handle_production_summary(args, token, base_url)
     else:
         raise RuntimeError(f"Unknown command: {args.command}")
 

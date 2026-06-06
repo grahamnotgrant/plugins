@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sentry": {
+      "cwd": ".",
+      "command": "node",
+      "args": [
+        "./mcp/server.mjs"
+      ]
+    }
+  }
+}
